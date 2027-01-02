@@ -345,7 +345,7 @@ int main() {
     for (unsigned k = 0; k < c.skips; ++k)
       d.m_vc1SkipSlots.push_back({(c.late + k) * step, c.late + k, false});
     const auto base = [&](unsigned i) -> uint64_t {
-      if (c.fields || i <= 16)
+      if (i <= 16)
         return i < c.late ? i * step : (c.late - 1) * step + gap + (i - c.late) * step;
       const double frames = static_cast<double>(i - 16) + (i < c.late ? 0.0 : static_cast<double>(c.skips));
       return 16 * step + static_cast<uint64_t>(std::llround(frames * duration));
@@ -530,7 +530,7 @@ int main() {
     }
   }
 
-  // Exact rational frame duration + fractional carry across interlaced (force_frameint=1),
+  // Exact rational frame duration + fractional carry across interlaced,
   // 59.94 fps and explicit-PTS (Blu-ray M2TS) VC-1 chains.
   {
     struct ExactCase { int videoRate; double exactUs; int vc1Interlace; bool hasPts; };
@@ -568,6 +568,138 @@ int main() {
       VideoPicture p;
       assert(g.GetPicture(p) == CDVDVideoCodec::VC_PICTURE);
       if (i > 0) assert(std::abs(p.iDuration - 40000.0) < 0.01);
+    }
+  }
+
+  // Interlaced VC-1 as fields, the second stamped half a frame after the
+  // first. The first fields must come out exactly as whole frames with the
+  // same timestamps do, and each second field half a frame later.
+  {
+    struct Fields
+    {
+      std::vector<double> first, second;
+    };
+    enum Drop { NONE, FIRST, SECOND };
+    auto replay = [](int rate, double exact, bool dtsOnly, const std::vector<uint64_t>& raw,
+                     bool fields, size_t dropAt, Drop drop, const std::vector<uint64_t>& skips) {
+      CAMLCodec d;
+      d.m_hints.codec = AV_CODEC_ID_VC1;
+      d.m_vc1Interlace = 1;
+      d.m_vc1DtsOnly = dtsOnly;
+      d.m_vc1HasPts = !dtsOnly;
+      d.m_repairTimestamps = true;
+      d.storage.video_rate = rate;
+      d.m_repairFrameDuration = exact;
+      for (uint64_t s : skips)
+        d.m_vc1SkipSlots.push_back({s, s, true});
+      Fields out;
+      double last = -1e18;
+      uint32_t index = 0;
+      const auto get = [&](uint64_t pts) {
+        d.incoming.push_back({pts, index++, fields});
+        VideoPicture p;
+        assert(d.GetPicture(p) == CDVDVideoCodec::VC_PICTURE);
+        assert(!fields || p.pts > last);
+        // The presenter drops a picture that repeats the previous one's value.
+        assert(AML::PTS::FromDecoder(d.m_outputPts) == p.pts);
+        assert(std::abs(p.iDuration - exact * (fields ? 0.5 : 1.0)) < 5.0);
+        return last = p.pts;
+      };
+      for (size_t i = 0; i < raw.size(); ++i) {
+        if (!fields || i != dropAt || drop != FIRST)
+          out.first.push_back(get(raw[i]));
+        if (fields && (i != dropAt || drop != SECOND))
+          out.second.push_back(get(raw[i] + static_cast<uint64_t>(exact / 2)));
+      }
+      return out;
+    };
+    auto same = [&](int rate, double exact, bool dtsOnly, const std::vector<uint64_t>& raw,
+                    bool closedUp = false, const std::vector<uint64_t>& skips = {}) {
+      const Fields frames = replay(rate, exact, dtsOnly, raw, false, 0, NONE, skips);
+      const Fields fields = replay(rate, exact, dtsOnly, raw, true, 0, NONE, skips);
+      for (size_t i = 0; i < raw.size(); ++i) {
+        const double late = fields.first[i] - frames.first[i];
+        const double gap = fields.second[i] - fields.first[i];
+        assert(late >= 0 && late <= (closedUp ? exact / 2 : 0.0));
+        assert(gap > 0 && gap <= exact / 2 + 1);
+        if (!closedUp)
+          assert(std::abs(gap - exact / 2) <= 1);
+      }
+      // Whatever the start did, the end is exact.
+      assert(fields.first.back() == frames.first.back());
+      assert(std::abs(fields.second.back() - fields.first.back() - exact / 2) <= 1);
+      return fields;
+    };
+
+    // Recorded on an AM6B+, in ms: Eagles 1080i29.97 (DTS-only Matroska) and
+    // the start of the Amadeus 480i29.97 disc stream. First fields.
+    const double ntsc = 1001.0 * DVD_TIME_BASE / 30000.0;
+    std::vector<uint64_t> eagles{0, 94}, amadeus;
+    for (unsigned i = 0; i < 400; ++i)
+      eagles.push_back(static_cast<uint64_t>(61000 + i / 2 * 2 * ntsc + (i % 2 ? 3 * ntsc : 0)));
+    eagles[1] = 94000;
+    for (int ms : {-349, 251, 318, 385, 451, 518, 585, 285})
+      amadeus.push_back(static_cast<uint64_t>(10000000 + ms * 1000));
+    for (unsigned i = 0; i < 400; ++i)
+      amadeus.push_back(static_cast<uint64_t>(10652000 + i * ntsc));
+    same(3203, ntsc, true, eagles);
+    same(3203, ntsc, false, amadeus, true);
+
+    // 29.97 and 25 fps: steady, a start burst that has to be caught up with,
+    // stall debris, and a seek without a reset.
+    for (const auto& [rate, exact] : {std::pair<int, double>{3203, ntsc}, {3840, 40000.0}}) {
+      const auto at = [e = exact](double f) { return static_cast<uint64_t>(1000000 + f * e); };
+      std::vector<uint64_t> steady, burst, debris, seek;
+      for (unsigned i = 0; i < 120; ++i) {
+        steady.push_back(at(i));
+        burst.push_back(at(i >= 1 && i <= 4 ? i + 9 : i));
+        debris.push_back(at(i == 60 ? i + 12 : i == 63 ? i - 9 : i));
+        seek.push_back(at(i < 60 ? i : i + 5000));
+      }
+      same(rate, exact, false, steady);
+      same(rate, exact, false, burst, true);
+      same(rate, exact, false, debris);
+      same(rate, exact, false, seek);
+
+      // The next first field stands out after a lost second.
+      const Fields lost = replay(rate, exact, false, steady, true, 50, SECOND, {});
+      assert(std::abs(lost.first.back() - static_cast<double>(steady.back())) <= 60);
+      assert(std::abs(lost.second.back() - lost.first.back() - exact / 2) <= 1);
+    }
+
+    // Reordered timestamps show a lost first field too.
+    const Fields whole = replay(3203, ntsc, true, eagles, true, 0, NONE, {});
+    for (size_t at : {100, 101})
+      for (Drop drop : {FIRST, SECOND}) {
+        const Fields lost = replay(3203, ntsc, true, eagles, true, at, drop, {});
+        assert(lost.first.back() == whole.first.back());
+        assert(lost.second.back() == whole.second.back());
+      }
+
+    // No drift over 100 minutes.
+    std::vector<uint64_t> longRun;
+    for (unsigned i = 0; i < 180000; ++i)
+      longRun.push_back(static_cast<uint64_t>(1000000 + i * ntsc));
+    const Fields f = same(3203, ntsc, false, longRun);
+    assert(std::abs(f.first.back() - f.first[16] - (180000 - 1 - 16) * ntsc) <= 1);
+
+    // Whole frames between the fields, as mixed streams have them.
+    CAMLCodec d;
+    d.m_repairFrameDuration = 40000.0;
+    d.m_hints.codec = AV_CODEC_ID_VC1;
+    d.m_vc1Interlace = 1;
+    d.m_vc1HasPts = d.m_repairTimestamps = true;
+    d.storage.video_rate = 3840;
+    for (unsigned i = 0; i < 200; ++i) {
+      const uint64_t raw = 1000000 + i * 40000ULL;
+      const bool pair = i / 7 % 2;
+      for (unsigned k = 0; k <= pair; ++k) {
+        d.incoming.push_back({raw + k * 20000, i, pair});
+        VideoPicture p;
+        assert(d.GetPicture(p) == CDVDVideoCodec::VC_PICTURE);
+        near(p.pts, raw + k * 20000);
+        near(p.iDuration, pair ? 20000 : 40000);
+      }
     }
   }
 
@@ -951,6 +1083,8 @@ int main() {
 
 
 def harness():
+    header = (AML / "AMLCodec.h").read_text()
+    assert re.search(r"GetOMXPts\(\) const \{ return static_cast<int>\(m_outputPts\); \}", header)
     wrapper = (AML / "DVDVideoCodecAmlogic.cpp").read_text()
     formats = sorted(set(re.findall(r"^\s*case (AV_CODEC_ID_\w+):", wrapper, re.M)))
     assert {"AV_CODEC_ID_H264", "AV_CODEC_ID_HEVC", "AV_CODEC_ID_VC1"} <= set(formats)

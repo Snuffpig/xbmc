@@ -71,7 +71,9 @@ public:
  std::shared_ptr<const void> m_dvSession=std::make_shared<const int>(1);
  std::shared_ptr<const void> m_videoMuteOwner;
  bool m_videoHoldDVWaiting=false;
- struct {StreamHdrType hdrType=StreamHdrType::HDR_TYPE_NONE;}m_hints;
+ enum {AV_CODEC_ID_VC1=70,AV_CODEC_ID_WMV3=71};static constexpr int UNIT_FREQ=96000;
+ struct {StreamHdrType hdrType=StreamHdrType::HDR_TYPE_NONE;int codec=0;}m_hints;
+ struct {std::atomic<unsigned> video_rate{3840};} storage,*am_private=&storage;
  bool VideoRestartHoldWanted() const;
  std::mutex m_presentationMutex,m_videoHoldMutex;
  bool m_presentationActive=true,m_videoHoldActive=false;
@@ -81,6 +83,8 @@ public:
  std::unique_ptr<Device> m_amlVideoFile=std::make_unique<Device>();
  struct Frame {uint64_t pts,index;bool interlaced=false;AML_FRAME_L5::Bounds liveL5;}; std::deque<Frame> m_reorderQueue;
  uint64_t m_prev_last_pts=0,m_last_pts=0,m_cur_pts=0,m_bufferIndex=0;
+ bool m_repairTimestamps=false;
+ uint64_t m_vc1FieldRaw=static_cast<uint64_t>(DVD_NOPTS_VALUE),m_vc1FieldOut=m_vc1FieldRaw,m_vc1FieldGap=0,m_outputPts=0;
  double m_prerollTarget=DVD_NOPTS_VALUE;
  bool m_keepMPEG2Progressive=false;
  int m_speed=DVD_PLAYSPEED_NORMAL;
@@ -96,7 +100,7 @@ public:
  static bool ReadVideoPresentation(VideoPresentation&);
  int PollFrame(const CAMLSession::Permit&);
  int ReleaseFrame(uint32_t,uint64_t,const CAMLSession::Permit&,bool=false);
- void DQBuf(){m_reorderQueue.push_back({5,3,false,{}});struct {int iFlags=0;double dts=0,pts=0;MPEG2OutputMode mpeg2OutputMode=MPEG2OutputMode::UNKNOWN;AML_FRAME_L5::Bounds amlFrameL5;} videoPicture; @DQBUF@ (void)videoPicture;}
+ void DQBuf(){m_reorderQueue.push_back({5,3,false,{}});const double repair_duration=40000;struct {int iFlags=0;double dts=0,pts=0,iDuration=0;MPEG2OutputMode mpeg2OutputMode=MPEG2OutputMode::UNKNOWN;AML_FRAME_L5::Bounds amlFrameL5;} videoPicture; @DQBUF@ (void)videoPicture;(void)repair_duration;}
  void Open(){auto r=m_session.Fence();assert(m_session.BeginMutation(r));assert(m_session.Complete(r,true));}
  void Reset(){auto r=m_session.Fence();assert(m_session.BeginMutation(r));HoldVideo(VideoRestartHoldWanted());assert(m_session.Complete(r,true));}
  void Submit(bool drop=false){auto p=m_session.Acquire(m_session.Epoch(),drop);assert(p);ReleaseFrame(3,1,p,drop);}
@@ -291,7 +295,10 @@ def main():
         dq=subprocess.check_output(['git','show',f'{args.baseline_dqbuf}:{CODEC}'],cwd=ROOT,text=True)
     pts_base=decoder_pts_base(dq)
     body=function(dq,'CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(')
-    dq=body[body.index('    m_prev_last_pts ='):body.index('    // Frame mode:')]
+    start='    const bool interlaced = m_reorderQueue'
+    if body.find(start) > body.index('m_prev_last_pts ='):
+        start='    m_prev_last_pts ='
+    dq=body[body.index(start):body.index('    // Frame mode:')]
     # The eligibility call now follows finalized PTS and preroll classification.
     # Execute that production fragment too; old-baseline mode retains its old call.
     if 'VideoHoldDecoded();' not in dq:

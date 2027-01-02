@@ -168,7 +168,7 @@ public:
   void          SetVideoRect(const CRect &SrcRect, const CRect &DestRect, uint64_t generation, const CAMLSession::Permit& permit);
   void          SetVideoRate(int videoRate);
   void RefreshDecoderRate(const CAMLSession::Permit& permit);
-  int           GetOMXPts() const { return static_cast<int>(m_cur_pts); }
+  int           GetOMXPts() const { return static_cast<int>(m_outputPts); }
   double        GetPts() const { return static_cast<double>(m_cur_pts); }
   uint32_t      GetBufferIndex() const { return m_bufferIndex; };
   static float  OMXPtsToSeconds(int omxpts);
@@ -310,6 +310,9 @@ private:
 
   std::atomic<int> m_speed; // Decoder speed writes overlap presentation rate queries.
   uint64_t         m_cur_pts;
+  // Time of the last picture handed over. The presenter takes two pictures with
+  // the same one for a duplicate, so each field needs its own.
+  uint64_t         m_outputPts = 0;
   double m_felInputDts{DVD_NOPTS_VALUE};
   double m_felInputStartDts{DVD_NOPTS_VALUE};
   uint64_t         m_last_pts;
@@ -352,9 +355,12 @@ private:
   // (coreelec.amlogic.vc1_repair_timestamps) - they are not trustworthy, see
   // OpenDecoder.
   bool m_repairTimestamps = false;
-  bool m_vc1RestoreForceFrameint = false;
-  int m_vc1PrevForceFrameint = 0;
-  void RestoreVc1ForceFrameint() noexcept;
+  // Interlaced VC-1, see GetPicture: the decoder's timestamp of a first field
+  // still waiting for its second, the time last handed over for a field, and
+  // the gap to the second field.
+  uint64_t m_vc1FieldRaw = static_cast<uint64_t>(DVD_NOPTS_VALUE);
+  uint64_t m_vc1FieldOut = static_cast<uint64_t>(DVD_NOPTS_VALUE);
+  uint64_t m_vc1FieldGap = 0;
   bool m_vc1HasPts = false;
   bool m_vc1DtsOnly = false;
   uint64_t m_vc1DtsShifted = 0;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host ASan/UBSan tests for VC-1 disc input, headers, rate scoping, and force_frameint."""
+"""Host ASan/UBSan tests for VC-1 disc input, headers and rate scoping."""
 
 import os
 from pathlib import Path
@@ -295,14 +295,11 @@ def build_source():
     note_vc1 = function(codec, 'void CAMLCodec::NoteVc1Input(')
     replace_skip = function(codec, 'void CAMLCodec::RestartVc1Headers(')
     replace_skip += function(codec, 'bool CAMLCodec::ReplaceVc1Skip(')
-    restore_ff = function(codec, 'void CAMLCodec::RestoreVc1ForceFrameint(')
 
-    # Extract the exact production rate-scoping + force_frameint + failure/close blocks
+    # Extract the exact production rate-scoping and repair selection blocks
     open_full = function(codec, 'bool CAMLCodec::OpenDecoderInternal(')
     rate_block = open_full[open_full.index('  am_private->video_rate = VideoRateFromHints'):open_full.index('  // SD H.264')]
-    ff_guard_block = open_full[open_full.index('  const bool isVc1 ='):open_full.index('  if (isVc1)')]
-    close_full = function(codec, 'void CAMLCodec::CloseDecoderInternal(')
-    close_restore_block = close_full[close_full.index('  RestoreVc1ForceFrameint();'):close_full.index('  am_packet_release(')]
+    repair_block = open_full[open_full.index('  const bool isVc1 ='):open_full.index('  if (isVc1)')]
 
     # Extract AddData() VC-1 classification + PTS suppression + NoteVc1Input
     add_full = function(codec, 'bool CAMLCodec::AddData(')
@@ -370,34 +367,7 @@ template <typename... Args>
 void Log(int, int, const char*, Args&&...) {{}}
 }}
 
-static std::map<std::string, int> g_sysfs_int;
-static bool g_fail_read = false;
-static std::optional<int> g_fail_write;
-static std::vector<int> g_writes;
-static bool g_force_frameint_exists = true;
 static bool g_vc1_repair_setting = true;
-
-struct CSysfsPath {{
-  std::string path;
-  explicit CSysfsPath(std::string p) : path(std::move(p)) {{}}
-  CSysfsPath(std::string p, int v) : path(std::move(p)) {{ Set(v); }}
-  CSysfsPath(std::string p, const char*) : path(std::move(p)) {{}}
-  bool Exists() const {{
-    return path.find("force_frameint") != std::string::npos && g_force_frameint_exists;
-  }}
-  template <typename T>
-  std::optional<T> Get() const {{
-    if (g_fail_read) return std::nullopt;
-    auto it = g_sysfs_int.find(path);
-    return it == g_sysfs_int.end() ? std::optional<T>{{}} : std::optional<T>{{it->second}};
-  }}
-  void Set(int v) const {{
-    g_writes.push_back(v);
-    if (g_fail_write == v)
-      throw std::runtime_error("sysfs write failed");
-    g_sysfs_int[path] = v;
-  }}
-}};
 
 struct CSettings {{
   static constexpr const char* SETTING_COREELEC_AMLOGIC_VC1_REPAIR_TIMESTAMPS = "vc1";
@@ -523,8 +493,6 @@ public:
   DllLibAmCodec dll;
   CDVDStreamInfo m_hints;
   bool m_repairTimestamps = false;
-  bool m_vc1RestoreForceFrameint = false;
-  int m_vc1PrevForceFrameint = 0;
   int m_vc1Interlace = -1;
   bool m_vc1HasPts = false, m_vc1DtsOnly = false;
   uint32_t m_state = 0;
@@ -547,24 +515,15 @@ public:
   }}
   ~CAMLCodec() {{ delete am_private; }}
 
-  void RestoreVc1ForceFrameint() noexcept;
   void NoteVc1Input(int picture, double dts, double pts);
   void RestartVc1Headers(const CDVDStreamInfo& hints);
   bool ReplaceVc1Skip(const uint8_t* data, size_t size);
 
-  bool RunOpen(const CDVDStreamInfo& hints, int failStep = 0) {{
+  void RunOpen(const CDVDStreamInfo& hints) {{
     m_hints = hints;
     am_private->video_format = (hints.codec == AV_CODEC_ID_VC1 || hints.codec == AV_CODEC_ID_WMV3) ? VFORMAT_VC1 : 0;
 {rate_block}
-{ff_guard_block}
-    if (failStep != 0)
-      return false;
-    forceFrameintGuard.armed = false;
-    return true;
-  }}
-
-  void RunClose() {{
-{close_restore_block}
+{repair_block}
   }}
 
   bool FeedAddData(uint8_t* pData, size_t iSize, double dts, double pts) {{
@@ -582,7 +541,6 @@ public:
   }}
 }};
 
-{restore_ff}
 {note_vc1}
 {replace_skip}
 {skip_tests()}
@@ -711,83 +669,32 @@ int main() {{
     assert(dll.writes.size() == 1);
   }}
 
-  // 3. force_frameint restored on normal close AND failed open
-  {{
-    g_force_frameint_exists = true;
-    g_vc1_repair_setting = true;
-    CDVDStreamInfo vc1i;
-    vc1i.codec = AV_CODEC_ID_VC1;
-    vc1i.codecOptions = CODEC_INTERLACED;
-    vc1i.fpsrate = 60000;
-    vc1i.fpsscale = 1001;
-
-    g_sysfs_int["/sys/module/amvdec_vc1/parameters/force_frameint"] = 2;
-    CAMLCodec c1;
-    assert(c1.RunOpen(vc1i, 0));
-    assert(g_sysfs_int["/sys/module/amvdec_vc1/parameters/force_frameint"] == 1);
-    c1.RunClose();
-    assert(g_sysfs_int["/sys/module/amvdec_vc1/parameters/force_frameint"] == 2);
-
-    g_sysfs_int["/sys/module/amvdec_vc1/parameters/force_frameint"] = 0;
-    CAMLCodec c2;
-    assert(!c2.RunOpen(vc1i, 1));
-    assert(g_sysfs_int["/sys/module/amvdec_vc1/parameters/force_frameint"] == 0);
-
-    g_sysfs_int["/sys/module/amvdec_vc1/parameters/force_frameint"] = 2;
-    CAMLCodec c3;
-    assert(!c3.RunOpen(vc1i, 2));
-    assert(g_sysfs_int["/sys/module/amvdec_vc1/parameters/force_frameint"] == 2);
-
-    const char* path = "/sys/module/amvdec_vc1/parameters/force_frameint";
-    for (int failStep : {{1, 0}}) {{
-      g_sysfs_int[path] = 0;
-      g_writes.clear();
-      g_errors = 0;
-      g_fail_write = 0;
-      CAMLCodec codec;
-      assert(codec.RunOpen(vc1i, failStep) == (failStep == 0));
-      if (!failStep)
-        codec.RunClose();
-      assert((g_writes == std::vector<int>{{1, 0}}));
-      assert(g_errors == 1 && !codec.m_vc1RestoreForceFrameint);
-      assert(g_sysfs_int[path] == 1);
-      g_fail_write.reset();
-    }}
-
-    // An unreadable parameter is not equivalent to an original value of zero.
-    g_sysfs_int[path] = 2;
-    g_writes.clear();
-    g_fail_read = true;
-    CAMLCodec unreadable;
-    assert(unreadable.RunOpen(vc1i));
-    assert(!unreadable.m_repairTimestamps && !unreadable.m_vc1RestoreForceFrameint);
-    unreadable.RunClose();
-    assert(g_writes.empty() && g_sysfs_int[path] == 2);
-    g_fail_read = false;
-
-    g_fail_write = 1;
-    g_errors = 0;
-    CAMLCodec unwritable;
-    assert(unwritable.RunOpen(vc1i));
-    assert(!unwritable.m_repairTimestamps && !unwritable.m_vc1RestoreForceFrameint);
-    unwritable.RunClose();
-    assert((g_writes == std::vector<int>{{1, 2}}));
-    assert(g_errors == 1 && g_sysfs_int[path] == 2);
-    g_fail_write.reset();
-  }}
+  // 3. The setting alone selects the repair, interlaced or not.
+  for (int codec : {{AV_CODEC_ID_VC1, AV_CODEC_ID_WMV3, AV_CODEC_ID_H264}})
+    for (int options : {{0, CODEC_INTERLACED}})
+      for (bool wanted : {{false, true}}) {{
+        g_vc1_repair_setting = wanted;
+        CDVDStreamInfo hints;
+        hints.codec = codec;
+        hints.codecOptions = options;
+        hints.fpsrate = 25;
+        hints.fpsscale = 1;
+        CAMLCodec c;
+        c.RunOpen(hints);
+        assert(c.m_repairTimestamps == (wanted && codec != AV_CODEC_ID_H264));
+      }}
+  g_vc1_repair_setting = true;
 
   // 4. CODEC_INTERLACED video_rate halving scoped strictly to VC-1/WMV3
   {{
-    g_sysfs_int["/sys/module/amvdec_vc1/parameters/force_frameint"] = 0;
     CDVDStreamInfo vc1;
     vc1.codec = AV_CODEC_ID_VC1;
     vc1.codecOptions = CODEC_INTERLACED;
     vc1.fpsrate = 50;
     vc1.fpsscale = 1;
     CAMLCodec cv;
-    assert(cv.RunOpen(vc1, 0));
+    cv.RunOpen(vc1);
     assert(cv.am_private->video_rate.load() == 3840);
-    cv.RunClose();
 
     CDVDStreamInfo h264;
     h264.codec = AV_CODEC_ID_H264;
@@ -795,9 +702,8 @@ int main() {{
     h264.fpsrate = 60000;
     h264.fpsscale = 1001;
     CAMLCodec ch;
-    assert(ch.RunOpen(h264, 0));
+    ch.RunOpen(h264);
     assert(ch.am_private->video_rate.load() == 1602);
-    ch.RunClose();
 
     CDVDStreamInfo mpeg2;
     mpeg2.codec = AV_CODEC_ID_MPEG2VIDEO;
@@ -805,12 +711,11 @@ int main() {{
     mpeg2.fpsrate = 50;
     mpeg2.fpsscale = 1;
     CAMLCodec cm;
-    assert(cm.RunOpen(mpeg2, 0));
+    cm.RunOpen(mpeg2);
     assert(cm.am_private->video_rate.load() == 1920);
-    cm.RunClose();
   }}
 
-  std::cout << "PASS: VC-1 disc AddData skip-PTS and replacement, Annex-B/E headers, force_frameint close/fail restore, and rate scoping\\n";
+  std::cout << "PASS: VC-1 disc AddData skip-PTS and replacement, Annex-B/E headers, repair selection, and rate scoping\\n";
   return 0;
 }}
 """

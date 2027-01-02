@@ -167,6 +167,10 @@ public:
   uint64_t m_vc1PendingAnchor = UINT64_MAX;
   double m_repairFrameDuration = 0.0;
   double m_vc1DtsRemainder = 0.0;
+  uint64_t m_vc1FieldRaw = static_cast<uint64_t>(DVD_NOPTS_VALUE);
+  uint64_t m_vc1FieldOut = static_cast<uint64_t>(DVD_NOPTS_VALUE);
+  uint64_t m_vc1FieldGap = 0;
+  uint64_t m_outputPts = 0;
   struct Vc1SkipSlot { uint64_t pts; uint64_t index; bool reordered; uint64_t inputTime = 0; };
   std::mutex m_vc1SkipMutex;
   std::deque<Vc1SkipSlot> m_vc1SkipSlots;
@@ -177,6 +181,7 @@ public:
     m_vc1DtsOutputs = 0;
     m_vc1PendingAnchor = UINT64_MAX;
     m_vc1DtsRemainder = 0.0;
+    m_vc1FieldRaw = m_vc1FieldOut = static_cast<uint64_t>(DVD_NOPTS_VALUE);
   }
   // Decoder-owned target; device and hold calls below are recording stubs.
   double m_prerollTarget = DVD_NOPTS_VALUE;

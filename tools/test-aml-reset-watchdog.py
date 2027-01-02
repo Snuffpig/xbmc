@@ -114,6 +114,7 @@ struct CAMLCodec {
   std::vector<int> m_vc1SkipSlots{1};
   unsigned m_vc1DtsOutputs=32;
   double m_vc1DtsRemainder=0.3;
+  uint64_t m_vc1FieldRaw=1, m_vc1FieldOut=2;
   uint64_t m_vc1PendingAnchor=7, m_vc1InputIndex=8, m_vc1LastReorderIndex=1;
   void ClearVc1SkipSlots();
   unsigned vc1HeaderRestarts=0;
@@ -157,6 +158,8 @@ int main() {
   assert(sdr.vc1SkipClears == 1 && sdr.m_vc1SkipSlots.empty());
   assert(!sdr.m_vc1DtsOutputs && sdr.m_vc1PendingAnchor == UINT64_MAX);
   assert(sdr.m_vc1DtsRemainder == 0.0);
+  assert(sdr.m_vc1FieldRaw == static_cast<uint64_t>(DVD_NOPTS_VALUE));
+  assert(sdr.m_vc1FieldOut == static_cast<uint64_t>(DVD_NOPTS_VALUE));
   sdr.m_hints.colorRange = AVCOL_RANGE_MPEG;
   sdr.priv.liveBorderToken = 1;
   sdr.ResetInternal();

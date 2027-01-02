@@ -22919,7 +22919,7 @@ msgstr ""
 #. Description for the setting with label #38092
 #: system/settings/settings.xml
 msgctxt "#38093"
-msgid "The Amlogic VC-1 decoder stamps its frames with unreliable timestamps, and for interlaced streams it emits fields that nothing downstream plays correctly. On (default) fixes both: timestamps are replaced with a clean chain at the stream's nominal frame rate, and interlaced streams are switched to the decoder's frame output. Without this VC-1 drifts out of sync in a way seeking does not fix, and interlaced titles play in slow motion. Off leaves the decoder's output completely untouched, which is only useful for comparison. Genuine discontinuities such as a seek are left alone either way. Only affects VC-1 and WMV3 on the hardware decoder; takes effect on the next playback start."
+msgid "The Amlogic VC-1 decoder stamps its frames with unreliable timestamps. On (default) replaces them with a clean chain at the stream's nominal frame rate. Without this VC-1 drifts out of sync in a way seeking does not fix. Off leaves the decoder's output completely untouched, which is only useful for comparison. Genuine discontinuities such as a seek are left alone either way. Only affects VC-1 and WMV3 on the hardware decoder; takes effect on the next playback start."
 msgstr ""
 
 #. Setting "Allow native HDMI PCM sample rates"

@@ -2691,74 +2691,21 @@ bool CAMLCodec::OpenDecoderInternal()
   // correct frames, and it showed up as periodic hitching on titles that play
   // cleanly without it.
   //
-  // Interlaced VC-1 needs one extra step first. The decoder's field output is
-  // unusable downstream (slow motion, lost audio), so amvdec_vc1 is asked for
-  // whole frames via its force_frameint parameter - its own parameter, read
-  // only in its interlaced branch, so nothing else can be affected. The
-  // demuxer's flag decides, because the old rate-based guard here compared
-  // GetVideoFps() against 25.0 while the demuxer doubles interlaced rates
-  // (1080i25 reports 50.0), so it never fired. An older amvdec_vc1 without
-  // the parameter still emits fields, and those must not be touched at all.
+  // Interlaced VC-1 comes out as fields, which the deinterlacer needs. The
+  // repair runs once per field pair, see GetPicture.
   //
-  // The setting turns the whole of this off together, so it stays a usable
-  // A/B against an untouched decoder, and the parameter is not rewritten
-  // behind the back of anyone testing the field branch by hand.
+  // With the setting off the decoder's output is untouched, for comparison.
   const bool isVc1 = (m_hints.codec == AV_CODEC_ID_VC1 || m_hints.codec == AV_CODEC_ID_WMV3);
   const bool isInterlaced = (m_hints.codecOptions & CODEC_INTERLACED) == CODEC_INTERLACED;
   const bool repairWanted = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
       CSettings::SETTING_COREELEC_AMLOGIC_VC1_REPAIR_TIMESTAMPS);
 
-  struct ForceFrameintGuard
-  {
-    CAMLCodec* codec;
-    bool armed = true;
-    ~ForceFrameintGuard()
-    {
-      if (armed)
-        codec->RestoreVc1ForceFrameint();
-    }
-  } forceFrameintGuard{this};
-
-  bool decoderEmitsFrames = false;
-  m_vc1RestoreForceFrameint = false;
-  if (isVc1 && isInterlaced && repairWanted)
-  {
-    CSysfsPath forceFrameint{"/sys/module/amvdec_vc1/parameters/force_frameint"};
-    if (forceFrameint.Exists())
-    {
-      // Leave field output alone if we cannot restore the original value.
-      if (const auto previous = forceFrameint.Get<int>())
-      {
-        m_vc1PrevForceFrameint = *previous;
-        m_vc1RestoreForceFrameint = true;
-        try
-        {
-          forceFrameint.Set(1);
-          decoderEmitsFrames = true;
-        }
-        catch (const std::exception& e)
-        {
-          CLog::Log(LOGERROR, "CAMLCodec::OpenDecoder - cannot set force_frameint: {}", e.what());
-          RestoreVc1ForceFrameint();
-        }
-      }
-    }
-    else
-    {
-      CLog::Log(LOGINFO, "CAMLCodec::OpenDecoder - interlaced VC-1 but amvdec_vc1 has no "
-                         "force_frameint; leaving the decoder's field output alone");
-    }
-  }
-
-  m_repairTimestamps = isVc1 && repairWanted && (!isInterlaced || decoderEmitsFrames);
+  m_repairTimestamps = isVc1 && repairWanted;
   if (isVc1)
     CLog::Log(LOGINFO, "CAMLCodec::OpenDecoder - VC-1 frame timing: {}",
               !repairWanted ? "repair disabled by setting, decoder output untouched"
-              : !m_repairTimestamps
-                  ? "decoder is emitting fields, left as it gave them"
-                  : isInterlaced
-                        ? "interlaced on the frame branch, timeline rebuilt at the nominal rate"
-                        : "timeline rebuilt at the nominal rate");
+              : isInterlaced ? "interlaced, timeline rebuilt per field pair"
+                             : "timeline rebuilt at the nominal rate");
 
   // Skipped frames are recognised from the picture header, which needs the
   // sequence header's INTERLACE flag. WMV3 (Simple/Main) has no such header
@@ -3108,7 +3055,6 @@ bool CAMLCodec::OpenDecoderInternal()
 
   CSysfsPath("/sys/class/video/freerun_mode", 1);
 
-  forceFrameintGuard.armed = false;
   // Retain the last successful mode if a reopen fails and has to be retried.
   m_dvStreamMode = am_private->gcodec.dv_enable && am_private->gcodec.dec_mode == STREAM_TYPE_STREAM;
   m_opened = true;
@@ -3207,7 +3153,6 @@ void CAMLCodec::CloseDecoderInternal()
   // Reset VC1 deinterlace workaround
   if (am_private->video_format == VFORMAT_VC1 && aml_get_cpufamily_id() <= AML_SC2)
     CSysfsPath("/sys/class/deinterlace/di0/debug", "di_debug_flag0x0");
-  RestoreVc1ForceFrameint();
 
   am_packet_release(&am_private->am_pkt);
   am_private->extradata = {};
@@ -3866,6 +3811,8 @@ int CAMLCodec::DequeueBuffer()
 void CAMLCodec::ClearVc1SkipSlots()
 {
   std::lock_guard<std::mutex> lock(m_vc1SkipMutex);
+  m_vc1FieldRaw = static_cast<uint64_t>(DVD_NOPTS_VALUE);
+  m_vc1FieldOut = static_cast<uint64_t>(DVD_NOPTS_VALUE);
   m_vc1DtsOutputs = 0;
   m_vc1DtsRemainder = 0.0;
   m_vc1PendingAnchor = UINT64_MAX;
@@ -3874,26 +3821,6 @@ void CAMLCodec::ClearVc1SkipSlots()
   m_vc1LastReorderIndex = UINT64_MAX;
 }
 
-void CAMLCodec::RestoreVc1ForceFrameint() noexcept
-{
-  if (!m_vc1RestoreForceFrameint)
-    return;
-
-  // Called from the open rollback guard as well as normal close.
-  m_vc1RestoreForceFrameint = false;
-  try
-  {
-    CSysfsPath("/sys/module/amvdec_vc1/parameters/force_frameint", m_vc1PrevForceFrameint);
-  }
-  catch (const std::exception& e)
-  {
-    CLog::Log(LOGERROR, "CAMLCodec - failed to restore force_frameint to {}: {}",
-              m_vc1PrevForceFrameint, e.what());
-  }
-}
-
-// The decoder starts from the extradata and drops everything up to the first I
-// picture. Do the same here.
 void CAMLCodec::RestartVc1Headers(const CDVDStreamInfo& hints)
 {
   m_vc1HaveReference = false;
@@ -4148,11 +4075,30 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
     // timestamp was tried and reverted: the timestamps are the unreliable part
     // (see OpenDecoder), and sorting correct frames by garbage keys showed up
     // as periodic hitching.
-    m_prev_last_pts = m_last_pts;
-    m_last_pts = m_cur_pts;
-    m_cur_pts = m_reorderQueue.front().pts;
-    m_bufferIndex = m_reorderQueue.front().index;
     const bool interlaced = m_reorderQueue.front().interlaced;
+    const bool is_vc1 = (m_hints.codec == AV_CODEC_ID_VC1 || m_hints.codec == AV_CODEC_ID_WMV3);
+    const double rate_duration =
+        static_cast<double>(am_private->video_rate.load(std::memory_order_relaxed)) * DVD_TIME_BASE / UNIT_FREQ;
+
+    // The decoder hands an interlaced VC-1 picture over as two fields, the
+    // second stamped half a frame after the first. Only the first goes through
+    // the repair, so that always works in whole frames. The second follows it.
+    const bool vc1Field = is_vc1 && m_repairTimestamps && interlaced;
+    const uint64_t fieldRaw = m_reorderQueue.front().pts;
+    const bool secondField =
+        vc1Field && m_vc1FieldRaw != static_cast<uint64_t>(DVD_NOPTS_VALUE) &&
+        std::abs(static_cast<double>(fieldRaw) - static_cast<double>(m_vc1FieldRaw) -
+                 0.5 * rate_duration) < 0.125 * rate_duration;
+    m_vc1FieldRaw =
+        vc1Field && !secondField ? fieldRaw : static_cast<uint64_t>(DVD_NOPTS_VALUE);
+
+    if (!secondField)
+    {
+      m_prev_last_pts = m_last_pts;
+      m_last_pts = m_cur_pts;
+      m_cur_pts = fieldRaw;
+    }
+    m_bufferIndex = m_reorderQueue.front().index;
     videoPicture.amlFrameL5 = m_reorderQueue.front().liveL5;
     m_reorderQueue.pop_front();
 
@@ -4172,10 +4118,11 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
 
     m_tp_last_frame = std::chrono::system_clock::now();
 
-    // Calculate frame duration
-    const double rate_duration =
-        static_cast<double>(am_private->video_rate.load(std::memory_order_relaxed)) * DVD_TIME_BASE / UNIT_FREQ;
-    const bool is_vc1 = (m_hints.codec == AV_CODEC_ID_VC1 || m_hints.codec == AV_CODEC_ID_WMV3);
+    const double repair_duration =
+        (m_repairFrameDuration > 0.0 &&
+         std::abs(m_repairFrameDuration - rate_duration) <= 0.01 * rate_duration)
+            ? m_repairFrameDuration
+            : rate_duration;
     const bool pts_reversal = (m_last_pts != DVD_NOPTS_VALUE && m_cur_pts < m_last_pts);
     const double picture_duration = static_cast<double>(m_cur_pts - m_last_pts);
 
@@ -4230,7 +4177,11 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
     if (m_outPtsRingCount < m_outPtsRing.size())
       m_outPtsRingCount++;
 
-    if (m_last_pts == DVD_NOPTS_VALUE)
+    if (secondField)
+    {
+      videoPicture.iDuration = repair_duration;
+    }
+    else if (m_last_pts == DVD_NOPTS_VALUE)
     {
       videoPicture.iDuration = rate_duration;
     }
@@ -4240,8 +4191,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       // left is to stop trusting what the decoder says the time is and lay a
       // clean chain over them instead.
       //
-      // Interlaced VC-1 never reaches here - it is excluded at open, see
-      // OpenDecoder. Trickplay is excluded too, its jumps are real. Pause is
+      // Trickplay is excluded, its jumps are real. Pause is
       // NOT: pausing flushes the decoder, which re-decodes
       // several seconds from the preceding keyframe, and all of that arrives
       // while the speed is still PAUSE. Letting those through unrepaired left
@@ -4332,17 +4282,12 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       constexpr uint32_t DTS_ALIGN_WINDOW = 16;
       // Adding a fractional microsecond step to an integer PTS used to
       // truncate it on every picture. Carry only consecutive rebuilt steps.
-      const double repair_duration =
-          (m_repairFrameDuration > 0.0 &&
-           std::abs(m_repairFrameDuration - rate_duration) <= 0.01 * rate_duration)
-              ? m_repairFrameDuration
-              : rate_duration;
       const double fraction = m_vc1DtsRemainder;
       m_vc1DtsRemainder = 0.0;
       const auto advance = [&](uint32_t frames) -> uint64_t
       {
         const double delta = repair_duration * frames;
-        if (interlaced || m_vc1DtsAlignFrames <= DTS_ALIGN_WINDOW)
+        if (m_vc1DtsAlignFrames <= DTS_ALIGN_WINDOW)
           return m_last_pts + static_cast<uint64_t>(delta);
         const double whole = std::round(delta + fraction);
         m_vc1DtsRemainder = (delta + fraction) - whole;
@@ -4841,7 +4786,33 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
     }
 
     videoPicture.dts = DVD_NOPTS_VALUE;
-    videoPicture.pts = AML::PTS::FromDecoder(m_cur_pts);
+    uint64_t outputPts = m_cur_pts;
+    if (secondField)
+    {
+      outputPts = m_vc1FieldOut + m_vc1FieldGap;
+    }
+    else if (vc1Field)
+    {
+      // While the repair recovers, its steps can be as short as a quarter of a
+      // frame. Close the fields up there, so that they stay in order.
+      const uint64_t half = static_cast<uint64_t>(std::round(0.5 * repair_duration));
+      const bool behind = m_vc1FieldOut != static_cast<uint64_t>(DVD_NOPTS_VALUE) &&
+                          m_cur_pts <= m_vc1FieldOut &&
+                          static_cast<double>(m_vc1FieldOut - m_cur_pts) < repair_duration;
+      const bool shortStep = m_last_pts != static_cast<uint64_t>(DVD_NOPTS_VALUE) &&
+                             m_cur_pts >= m_last_pts &&
+                             static_cast<double>(m_cur_pts - m_last_pts) < 0.75 * repair_duration;
+      m_vc1FieldGap = behind || shortStep ? half / 4 : half;
+      if (behind)
+        outputPts = m_vc1FieldOut + m_vc1FieldGap;
+    }
+    if (vc1Field)
+    {
+      m_vc1FieldOut = outputPts;
+      videoPicture.iDuration *= 0.5;
+    }
+    m_outputPts = outputPts;
+    videoPicture.pts = AML::PTS::FromDecoder(outputPts);
 
     // Input DROP describes the packet currently being fed, not this asynchronous
     // output. Keep decoding references, but reject decoded preroll even after
